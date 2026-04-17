@@ -1,0 +1,27 @@
+wing: novitus_noviapi
+rooms:
+- name: src
+  description: Files from src/
+  keywords:
+  - src
+- name: documentation
+  description: Files from docs/
+  keywords:
+  - docs
+  - documentation
+- name: contracts
+  description: Files from contracts/
+  keywords:
+  - contracts
+- name: scripts
+  description: Files from scripts/
+  keywords:
+  - scripts
+- name: testing
+  description: Files from tests/
+  keywords:
+  - testing
+  - tests
+- name: general
+  description: Files that don't fit other rooms
+  keywords: []
