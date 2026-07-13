@@ -67,7 +67,7 @@ def test_sync_token_provider_raises_runtime_error_when_valid_token_is_missing(
         transport=httpx.MockTransport(_unexpected_request),
     )
     provider = _SyncTokenProvider(client)
-    monkeypatch.setattr(provider, '_token_is_valid', lambda: True)
+    monkeypatch.setattr('noviapi.client._token_is_valid', lambda token, **_: True)
 
     with pytest.raises(RuntimeError, match='Token cache invariant violated'):
         provider.get_valid_token()
@@ -84,7 +84,7 @@ async def test_async_token_provider_raises_runtime_error_when_valid_token_is_mis
         transport=httpx.MockTransport(_unexpected_request),
     )
     provider = _AsyncTokenProvider(client)
-    monkeypatch.setattr(provider, '_token_is_valid', lambda: True)
+    monkeypatch.setattr('noviapi.client._token_is_valid', lambda token, **_: True)
 
     with pytest.raises(RuntimeError, match='Token cache invariant violated'):
         await provider.get_valid_token()

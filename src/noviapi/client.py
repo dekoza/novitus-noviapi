@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
-import anyio
 import httpx
 from pydantic import ValidationError as PydanticValidationError
 
@@ -41,6 +39,13 @@ from noviapi.models import (
     ResponsePayload,
     StatusCommand,
     TokenResponse,
+)
+from noviapi.token_store import (
+    DEFAULT_LOCK_TIMEOUT_SECONDS,
+    AsyncInMemoryTokenStore,
+    AsyncTokenStore,
+    InMemoryTokenStore,
+    TokenStore,
 )
 
 SendModel = TypeVar(
@@ -214,55 +219,87 @@ def _validate_check_response(
     return response
 
 
-class _SyncTokenProvider:
-    def __init__(self, client: httpx.Client) -> None:
-        self._client = client
-        self._lock = threading.RLock()
-        self._token: TokenResponse | None = None
+def _token_is_valid(
+    token: TokenResponse | None, *, margin_seconds: float = 0.0
+) -> bool:
+    if token is None:
+        return False
+    return token.expiration_date > datetime.now(UTC) + timedelta(seconds=margin_seconds)
 
-    def _token_is_valid(self) -> bool:
-        return self._token is not None and self._token.expiration_date > datetime.now(
-            UTC
-        )
+
+class _LockTimeoutError(NoviApiResponseError):
+    pass
+
+
+class _SyncTokenProvider:
+    def __init__(
+        self,
+        client: httpx.Client,
+        store: TokenStore | None = None,
+        *,
+        refresh_margin_seconds: float = 0.0,
+    ) -> None:
+        self._client = client
+        self._store = store if store is not None else InMemoryTokenStore()
+        self._refresh_margin_seconds = refresh_margin_seconds
+
+    def _locked(self) -> bool:
+        return self._store.try_lock(DEFAULT_LOCK_TIMEOUT_SECONDS)
 
     def _request_new_token_unlocked(self) -> TokenResponse:
         response = self._client.get('/token', auth=None)
         if response.status_code >= 400:
             raise _build_response_exception(response)
         token = _validate_json_response(response, TokenResponse)
-        self._token = token
+        self._store.save(token)
         return token
 
     def request_new_token(self) -> TokenResponse:
-        with self._lock:
+        if not self._locked():
+            raise _LockTimeoutError(
+                'Timed out waiting for the token store lock', status_code=0
+            )
+        try:
             return self._request_new_token_unlocked()
+        finally:
+            self._store.unlock()
 
     def get_valid_token(self) -> str:
-        with self._lock:
-            if self._token_is_valid():
-                token = self._token
-                if token is None:
+        if not self._locked():
+            cached = self._store.load()
+            if cached is not None:
+                return cached.token
+            raise _LockTimeoutError(
+                'Timed out waiting for the token store lock', status_code=0
+            )
+        try:
+            cached = self._store.load()
+            if _token_is_valid(cached, margin_seconds=self._refresh_margin_seconds):
+                if cached is None:
                     raise RuntimeError(TOKEN_CACHE_INVARIANT_MESSAGE)
-                return token.token
-            if self._token is None:
+                return cached.token
+            if cached is None:
                 return self._request_new_token_unlocked().token
-            return self._refresh_token_unlocked(self._token.token).token
+            return self._refresh_token_unlocked(cached.token).token
+        finally:
+            self._store.unlock()
 
     def _refresh_token_unlocked(self, current_token: str | None) -> TokenResponse:
-        if self._token is None:
+        cached = self._store.load()
+        if cached is None:
             return self._request_new_token_unlocked()
         if (
             current_token is not None
-            and self._token.token != current_token
-            and self._token_is_valid()
+            and cached.token != current_token
+            and _token_is_valid(cached, margin_seconds=self._refresh_margin_seconds)
         ):
-            return self._token
+            return cached
         response = self._client.request(
             'PATCH',
             '/token',
             auth=None,
             headers={
-                'Authorization': f'Bearer {self._token.token}',
+                'Authorization': f'Bearer {cached.token}',
                 'Content-Type': 'text/plain',
             },
             content=b'',
@@ -270,67 +307,95 @@ class _SyncTokenProvider:
         if response.status_code >= 400:
             raise _build_response_exception(response)
         token = _validate_json_response(response, TokenResponse)
-        self._token = token
+        self._store.save(token)
         return token
 
     def refresh_token(self, current_token: str | None = None) -> TokenResponse:
-        with self._lock:
+        if not self._locked():
+            cached = self._store.load()
+            if cached is not None:
+                return cached
+            raise _LockTimeoutError(
+                'Timed out waiting for the token store lock', status_code=0
+            )
+        try:
             return self._refresh_token_unlocked(current_token)
+        finally:
+            self._store.unlock()
 
     def clear(self) -> None:
-        with self._lock:
-            self._token = None
+        self._store.clear()
 
 
 class _AsyncTokenProvider:
-    def __init__(self, client: httpx.AsyncClient) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        store: AsyncTokenStore | None = None,
+        *,
+        refresh_margin_seconds: float = 0.0,
+    ) -> None:
         self._client = client
-        self._lock = anyio.Lock()
-        self._token: TokenResponse | None = None
+        self._store = store if store is not None else AsyncInMemoryTokenStore()
+        self._refresh_margin_seconds = refresh_margin_seconds
 
-    def _token_is_valid(self) -> bool:
-        return self._token is not None and self._token.expiration_date > datetime.now(
-            UTC
-        )
+    async def _locked(self) -> bool:
+        return await self._store.try_lock(DEFAULT_LOCK_TIMEOUT_SECONDS)
 
     async def _request_new_token_unlocked(self) -> TokenResponse:
         response = await self._client.get('/token', auth=None)
         if response.status_code >= 400:
             raise _build_response_exception(response)
         token = _validate_json_response(response, TokenResponse)
-        self._token = token
+        await self._store.save(token)
         return token
 
     async def request_new_token(self) -> TokenResponse:
-        async with self._lock:
+        if not await self._locked():
+            raise _LockTimeoutError(
+                'Timed out waiting for the token store lock', status_code=0
+            )
+        try:
             return await self._request_new_token_unlocked()
+        finally:
+            await self._store.unlock()
 
     async def get_valid_token(self) -> str:
-        async with self._lock:
-            if self._token_is_valid():
-                token = self._token
-                if token is None:
+        if not await self._locked():
+            cached = await self._store.load()
+            if cached is not None:
+                return cached.token
+            raise _LockTimeoutError(
+                'Timed out waiting for the token store lock', status_code=0
+            )
+        try:
+            cached = await self._store.load()
+            if _token_is_valid(cached, margin_seconds=self._refresh_margin_seconds):
+                if cached is None:
                     raise RuntimeError(TOKEN_CACHE_INVARIANT_MESSAGE)
-                return token.token
-            if self._token is None:
+                return cached.token
+            if cached is None:
                 return (await self._request_new_token_unlocked()).token
-            return (await self._refresh_token_unlocked(self._token.token)).token
+            return (await self._refresh_token_unlocked(cached.token)).token
+        finally:
+            await self._store.unlock()
 
     async def _refresh_token_unlocked(self, current_token: str | None) -> TokenResponse:
-        if self._token is None:
+        cached = await self._store.load()
+        if cached is None:
             return await self._request_new_token_unlocked()
         if (
             current_token is not None
-            and self._token.token != current_token
-            and self._token_is_valid()
+            and cached.token != current_token
+            and _token_is_valid(cached, margin_seconds=self._refresh_margin_seconds)
         ):
-            return self._token
+            return cached
         response = await self._client.request(
             'PATCH',
             '/token',
             auth=None,
             headers={
-                'Authorization': f'Bearer {self._token.token}',
+                'Authorization': f'Bearer {cached.token}',
                 'Content-Type': 'text/plain',
             },
             content=b'',
@@ -338,16 +403,24 @@ class _AsyncTokenProvider:
         if response.status_code >= 400:
             raise _build_response_exception(response)
         token = _validate_json_response(response, TokenResponse)
-        self._token = token
+        await self._store.save(token)
         return token
 
     async def refresh_token(self, current_token: str | None = None) -> TokenResponse:
-        async with self._lock:
+        if not await self._locked():
+            cached = await self._store.load()
+            if cached is not None:
+                return cached
+            raise _LockTimeoutError(
+                'Timed out waiting for the token store lock', status_code=0
+            )
+        try:
             return await self._refresh_token_unlocked(current_token)
+        finally:
+            await self._store.unlock()
 
     async def clear(self) -> None:
-        async with self._lock:
-            self._token = None
+        await self._store.clear()
 
 
 class _SyncRequestMixin:
@@ -543,6 +616,8 @@ class NoviApiClient(_SyncRequestMixin):
         verify: bool | str = True,
         transport: httpx.BaseTransport | None = None,
         trust_env: bool = False,
+        token_store: TokenStore | None = None,
+        token_refresh_margin_seconds: float = 0.0,
     ) -> None:
         normalized_base_url = _normalize_base_url(base_url)
         self._root_url = normalized_base_url
@@ -554,7 +629,11 @@ class NoviApiClient(_SyncRequestMixin):
             trust_env=trust_env,
             headers={'User-Agent': 'novitus-noviapi'},
         )
-        self._token_provider = _SyncTokenProvider(self._client)
+        self._token_provider = _SyncTokenProvider(
+            self._client,
+            store=token_store,
+            refresh_margin_seconds=token_refresh_margin_seconds,
+        )
 
     def close(self) -> None:
         self._client.close()
@@ -794,6 +873,8 @@ class NoviApiAsyncClient(_AsyncRequestMixin):
         verify: bool | str = True,
         transport: httpx.AsyncBaseTransport | None = None,
         trust_env: bool = False,
+        token_store: AsyncTokenStore | None = None,
+        token_refresh_margin_seconds: float = 0.0,
     ) -> None:
         normalized_base_url = _normalize_base_url(base_url)
         self._root_url = normalized_base_url
@@ -805,7 +886,11 @@ class NoviApiAsyncClient(_AsyncRequestMixin):
             trust_env=trust_env,
             headers={'User-Agent': 'novitus-noviapi'},
         )
-        self._token_provider = _AsyncTokenProvider(self._client)
+        self._token_provider = _AsyncTokenProvider(
+            self._client,
+            store=token_store,
+            refresh_margin_seconds=token_refresh_margin_seconds,
+        )
 
     async def aclose(self) -> None:
         await self._client.aclose()

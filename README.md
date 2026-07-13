@@ -94,6 +94,45 @@ with NoviApiClient('http://127.0.0.1:8888/api/v1') as client:
     client.token_refresh(token.token)
 ```
 
+### Sharing a token across clients
+
+By default each client keeps its own token in memory for its own lifetime.
+Most NoviAPI devices tolerate only one active token and rate-limit token
+requests per hour, so if multiple client instances or processes talk to the
+same device, each minting its own token can exhaust that budget and start
+failing every one of them with `TooManyTokenRequestsError`.
+
+Pass a `token_store` to share one token instead. `FileTokenStore` ships with
+the library and needs no external service -- it persists the token to a file
+(in the OS temp dir by default) guarded by a lockfile, so every process on
+the machine reuses the same token:
+
+```python
+from noviapi import FileTokenStore, NoviApiClient
+
+store = FileTokenStore('http://127.0.0.1:8888/api/v1')
+with NoviApiClient('http://127.0.0.1:8888/api/v1', token_store=store) as client:
+    client.queue_check()
+```
+
+Implement the `TokenStore` protocol (`load`/`save`/`clear`/`try_lock`/`unlock`)
+to back this with anything else -- Redis, a database row, etc.
+
+Pass `token_refresh_margin_seconds` to refresh proactively before a token
+actually expires, instead of waiting for it to lapse (or for a request to
+come back 401):
+
+```python
+NoviApiClient(
+    'http://127.0.0.1:8888/api/v1',
+    token_store=store,
+    token_refresh_margin_seconds=60,
+)
+```
+
+`NoviApiAsyncClient` accepts the same `token_store` (implementing
+`AsyncTokenStore`) and `token_refresh_margin_seconds` parameters.
+
 ## Error handling
 
 Transport problems and API errors are separated.
