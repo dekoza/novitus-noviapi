@@ -304,6 +304,12 @@ class _SyncTokenProvider:
             },
             content=b'',
         )
+        if response.status_code == 401:
+            # The device no longer honours the cached token, whatever its
+            # expiration_date says. Keeping it would lock every later request
+            # into the same 401 pair with nothing ever minting a replacement.
+            self._store.clear()
+            return self._request_new_token_unlocked()
         if response.status_code >= 400:
             raise _build_response_exception(response)
         token = _validate_json_response(response, TokenResponse)
@@ -400,6 +406,10 @@ class _AsyncTokenProvider:
             },
             content=b'',
         )
+        if response.status_code == 401:
+            # See _SyncTokenProvider._refresh_token_unlocked.
+            await self._store.clear()
+            return await self._request_new_token_unlocked()
         if response.status_code >= 400:
             raise _build_response_exception(response)
         token = _validate_json_response(response, TokenResponse)
