@@ -130,6 +130,12 @@ NoviApiClient(
 )
 ```
 
+A stored token the device has stopped honouring -- `401` on use and `401` on
+the `PATCH /token` refresh, whatever its `expiration_date` says -- is dropped
+from the store and replaced by a freshly minted one, and the request is retried
+once. Only a `401` from the refresh does that: a `403` or `429` still raises,
+because minting cannot help there.
+
 `NoviApiAsyncClient` accepts the same `token_store` (implementing
 `AsyncTokenStore`) and `token_refresh_margin_seconds` parameters.
 
